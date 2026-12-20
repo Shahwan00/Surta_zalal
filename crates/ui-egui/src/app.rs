@@ -239,7 +239,7 @@ impl RePixelApp {
         let (service, panels) = FileService::new(wake.clone());
         let service = Arc::new(service);
         let jobs: Arc<dyn Jobs> = Arc::new(ThreadJobs);
-        let info = AppInfo { id: APP_ID, name: "Fotoصافي", version: env!("CARGO_PKG_VERSION") };
+        let info = AppInfo { id: APP_ID, name: "Surta_zalal", version: env!("CARGO_PKG_VERSION") };
         let host = Arc::new(Host::builder(info).files(service.clone()).jobs(jobs.clone()).build());
         {
             // The engine's background jobs repaint the window when they have news.
@@ -830,7 +830,7 @@ impl RePixelApp {
         let body_label = self.tr.t("Workspace");
         let in_window_menu = self.menus.as_ref().is_some_and(|m| m.wants_bar(ui));
         AppShell::new(WindowKey::main())
-            .window_title("Fotoصافي")
+            .window_title("Surta_zalal")
             .body_label(body_label)
             .title_bar(|ui, _, app: &mut RePixelApp| {
                 if crate::title_bar::show(ui) {
@@ -1008,7 +1008,7 @@ impl RePixelApp {
             return;
         }
         let info = AboutInfo::new(
-            "Fotoصافي",
+            "Surta_zalal",
             self.tr.t("Open-source AI image upscaling and restoration, built on the Craft libraries. An independent project."),
             env!("CARGO_PKG_VERSION"),
         );
@@ -1328,7 +1328,7 @@ pub fn run(services: Services, open: Vec<PathBuf>) -> Result<(), String> {
     };
     // The app draws its own title bar (the cube and the name); `REPIXEL_TITLEBAR=system` gives the system's back.
     let frame = policy::decide_for(Prefix::new("REPIXEL"), policy::Backend::from_env(), policy::TitleBarPref::Integrated);
-    let spec = AppSpec::new(APP_ID, "Fotoصافي", Defaults::new(WINDOW, WINDOW_MIN)).placement(Arc::new(Mutex::new(placement))).frame(frame);
+    let spec = AppSpec::new(APP_ID, "Surta_zalal", Defaults::new(WINDOW, WINDOW_MIN)).placement(Arc::new(Mutex::new(placement))).frame(frame);
     crate::start::run(spec, move |ctx: &Context| {
         let mut app = RePixelApp::new(Engine::new(services), tr).with_settings(settings).with_host(ctx).with_system_menus(ctx);
         if !open.is_empty() {

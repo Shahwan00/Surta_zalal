@@ -1,6 +1,16 @@
+## Surta_zalal للموبايل والآيباد والكمبيوتر
+
+تعمل [نسخة الويب](web/) مباشرة في المتصفح. اختر صورة، واضبط الوضوح والتشويش والتباين والإضاءة، ثم اسحب الفاصل للمقارنة واحفظ النتيجة بصيغة PNG أو JPEG. الحد الأعلى 12 مليون بكسل و8192 بكسل لكل ضلع. تعمل هذه النسخة بخوارزميات محلية للتكبير والتحسين ولا تشغّل نماذج الذكاء الاصطناعي الموضحة أدناه.
+
+للتجربة المحلية شغّل `python3 -m http.server 8080 --directory web` ثم افتح `http://localhost:8080`. للتثبيت على الهاتف افتح النسخة المستضافة عبر HTTPS واختر «إضافة إلى الشاشة الرئيسية» في Safari أو Chrome.
+
+Demo image in web/demo.jpg is the unchanged samples/sample-original.jpg. See [photo credits](samples/README.md) and [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+## نسخة الكمبيوتر المبنية على RePixel
+
 <div align="center">
   <img src="docs/images/repixel-logo.svg" alt="RePixel logo" width="120" height="132">
-  <h1>Fotoصافي</h1>
+  <h1>Surta_zalal</h1>
   <p dir="rtl">نسخة مستقلة من <a href="https://github.com/juansebsol/re-pixel/tree/f17d565da3aff6335e4f3974cc9883424659a4e5">RePixel</a> لتكبير الصور وترميمها على الكمبيوتر. عدّلنا اسم العرض في الواجهة. روابط التنزيل أدناه تخص البرنامج الأصلي. تُحمّل النماذج من داخل البرنامج ولكل نموذج ترخيص مستقل.</p>
   <p><strong>AI image upscaling and restoration that runs on your own computer.</strong><br>
   Open source and written in Rust. No account, no subscription, no cloud.</p>

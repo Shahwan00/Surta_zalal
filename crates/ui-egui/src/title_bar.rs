@@ -20,7 +20,7 @@ pub(crate) fn show(ui: &mut Ui) -> bool {
         .show(ui, |ui, _| {
             // Decorative: the name beside it says what it is. A step above the icon side, so it reads beside the name.
             let _ = Picture::new("", MARK_KEY, &mark).extent(PictureSize::Thumb(ThumbSize::Small)).show(ui);
-            let _ = Text::new("Fotoصافي").role(TypeRole::BodyStrong).show(ui);
+            let _ = Text::new("Surta_zalal").role(TypeRole::BodyStrong).show(ui);
         })
         .output
         .close_requested

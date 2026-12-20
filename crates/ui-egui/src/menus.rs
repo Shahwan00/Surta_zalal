@@ -25,7 +25,7 @@ pub(crate) struct Menus {
 }
 
 fn options() -> LayoutOptions<'static> {
-    LayoutOptions::new("Fotoصافي")
+    LayoutOptions::new("Surta_zalal")
 }
 
 impl Menus {
