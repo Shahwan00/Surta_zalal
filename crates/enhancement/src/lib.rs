@@ -1,0 +1,803 @@
+//! The upscale pipeline (L3): a whole picture in, the enlarged picture out.
+//!
+//! 1. The picture is cut into overlapped tiles (`repixel-tiling`), each small enough for the model and carrying the
+//!    model's receptive radius of real context, so the kept parts join without seams or blending.
+//! 2. Each tile runs through a [`TileRunner`] — the shared AI client in the app ([`ModelTiles`]), a stand-in in
+//!    tests — one at a time, with progress after each and a cancel check while it runs.
+//! 3. The kept parts are placed at the model's scale; the model's output is then resampled to the size asked for
+//!    when that differs (Lanczos, from craft-develop), and alpha, which the model does not see, is enlarged from
+//!    the source and put back.
+//!
+//! Faces can then be restored ([`restore_faces`]): found in the source, restored one by one by a face model, and put
+//! back into the enlargement.
+//!
+//! A picture that was enlarged before holds its detail at a coarser scale than its pixels, which a model cannot use
+//! ([`SourceDetail`]). The pipeline can shrink it to its real detail size first ([`detail_scale`] measures it) and
+//! then run the model in chained passes up to the size asked for; a model that draws detail of its own takes the
+//! picture as it is when the real detail is measured ([`TileRunner::shrinks_to_real_detail`]). A model whose output
+//! depends on the whole tile (a normalisation) cannot be tiled exactly; its tiles are blended
+//! ([`TileRunner::blends`]), and a picture that fits in one tile runs whole. A model that takes one tile size and
+//! draws detail of its own (a diffusion model) runs on fixed windows that overlap by a quarter
+//! ([`TileRunner::windows`]): a picture smaller than a window is padded by repeating its edge and cropped after, and
+//! the windows are blended by a Hann window kept at full weight on the picture's border, so a picture that fits one
+//! window gives the same result tiled and whole.
+
+#![forbid(unsafe_code)]
+// No panic path in production code: malformed input reports an error (Craft house rules).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+mod faces;
+mod sharpen;
+
+pub use faces::{FaceRestorer, ModelFaces, restore_faces};
+pub use sharpen::sharpen;
+
+use craft::develop::raster::Image as Plane;
+use craft::develop::raster::resample::{Filter, resize};
+use repixel_core::{CoreError, Dimensions, NativeScale, ScalePlan, ScaleRequest, SourceDetail};
+pub use repixel_inference::TilePoll;
+use repixel_inference::{Inference, TileJob, UpscaleModel, UpscaleStatus};
+use repixel_tiling::TileError;
+pub use repixel_tiling::Windows;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use thiserror::Error;
+
+/// The largest tile core, in pixels per edge. Larger cores waste less on overlapping context; this keeps one
+/// tile's activations within a modest GPU budget.
+pub const MAX_CORE: u32 = 512;
+
+/// How long to wait between polls of a running tile.
+const POLL: Duration = Duration::from_millis(4);
+
+/// The most model passes one enhancement runs (a 4× model reaches 64× in three).
+pub const MAX_PASSES: usize = 3;
+
+/// How much a picture may lose, in RMS grey levels, when shrunk and enlarged back for its detail to count as
+/// coarser than its pixels. Sharp pictures lose 5 or more at a 1.5× shrink; an enlarged one loses under 1.5.
+const DETAIL_TOLERANCE: f64 = 1.5;
+
+/// The largest centre region [`detail_scale`] measures, per edge, to stay quick on large pictures.
+const DETAIL_SAMPLE: usize = 1024;
+
+/// The smallest picture edge [`detail_scale`] measures; a smaller picture is taken as it is.
+const DETAIL_MIN: u32 = 64;
+
+/// Runs one tile of an image-to-image model.
+pub trait TileRunner: Send + Sync {
+    /// The model's name when it can run, or a sentence saying why it cannot.
+    fn ready(&self) -> Result<String, String>;
+    /// The context, in pixels, a tile needs around the part it keeps (the model's receptive radius).
+    fn context(&self) -> u32;
+    /// The largest tile the model takes, in pixels, context included.
+    fn max_tile_pixels(&self) -> u64;
+    /// The model's enlargement factor (its output is this many times wider and taller than a tile).
+    fn scale(&self) -> u32;
+    /// Whether tiles must be blended: the model's output depends on more than [`TileRunner::context`] around a pixel
+    /// (a normalisation over the tile), so tiles never join exactly. A picture that fits in one tile then runs whole.
+    fn blends(&self) -> bool {
+        false
+    }
+    /// Fixed square windows, for a model that takes only one tile size: the window's side and the step between
+    /// windows, in input pixels. Its tiles are then blended by a Hann window, and a picture smaller than a window is
+    /// padded by repeating its edge and cropped after. `None` (the default) tiles by [`TileRunner::context`] and
+    /// [`TileRunner::max_tile_pixels`].
+    fn windows(&self) -> Option<Windows> {
+        None
+    }
+    /// The scales the model runs at natively. Most have one, [`TileRunner::scale`]; for a model with several, the
+    /// pipeline picks the smallest that reaches the size asked for (the largest, in chained passes, beyond it).
+    fn scales(&self) -> Vec<u32> {
+        vec![self.scale()]
+    }
+    /// The windows the model takes at `scale`, for a model with several scales; [`TileRunner::windows`] otherwise.
+    fn windows_at(&self, scale: u32) -> Option<Windows> {
+        let _ = scale;
+        self.windows()
+    }
+    /// Whether a picture whose real detail is measured ([`SourceDetail::Auto`]) is shrunk to it first for this model,
+    /// as for most (the default). A model that draws detail of its own (a generative one) answers `false` and takes
+    /// the picture as it is: it draws from a soft picture anyway, and a shrink would chain passes that redraw its own
+    /// drawing. A shrink asked for ([`SourceDetail::Shrink`]) still applies.
+    fn shrinks_to_real_detail(&self) -> bool {
+        true
+    }
+    /// Starts `w × h` RGB8 pixels.
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String>;
+
+    /// Starts one tile with `options`; a runner that takes none starts it as [`TileRunner::start`] does.
+    fn start_with(&self, rgb: Vec<u8>, w: u32, h: u32, options: &TileOptions) -> Result<Box<dyn RunningTile>, String> {
+        let _ = options;
+        self.start(rgb, w, h)
+    }
+}
+
+/// What one job asks of every tile it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TileOptions {
+    /// The General model's denoise strength, 0 to 1 (1 as published); `None` leaves the model as it is.
+    pub denoise: Option<f32>,
+    /// The fine-detail model's strength, 0 to 8; `None` leaves it at its default.
+    pub creativity: Option<u32>,
+}
+
+/// `runner` with `options` on every tile it starts.
+pub struct WithOptions<'a> {
+    runner: &'a dyn TileRunner,
+    options: TileOptions,
+}
+
+impl<'a> WithOptions<'a> {
+    /// `runner`, starting each tile with `options`.
+    pub fn new(runner: &'a dyn TileRunner, options: TileOptions) -> Self {
+        WithOptions { runner, options }
+    }
+}
+
+impl TileRunner for WithOptions<'_> {
+    fn ready(&self) -> Result<String, String> {
+        self.runner.ready()
+    }
+
+    fn context(&self) -> u32 {
+        self.runner.context()
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        self.runner.max_tile_pixels()
+    }
+
+    fn scale(&self) -> u32 {
+        self.runner.scale()
+    }
+
+    fn blends(&self) -> bool {
+        self.runner.blends()
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        self.runner.windows()
+    }
+
+    fn scales(&self) -> Vec<u32> {
+        self.runner.scales()
+    }
+
+    fn windows_at(&self, scale: u32) -> Option<Windows> {
+        self.runner.windows_at(scale)
+    }
+
+    fn shrinks_to_real_detail(&self) -> bool {
+        self.runner.shrinks_to_real_detail()
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.runner.start_with(rgb, w, h, &self.options)
+    }
+}
+
+/// A started tile.
+pub trait RunningTile: Send {
+    /// Where it stands.
+    fn poll(&mut self) -> TilePoll;
+    /// Asks it to stop.
+    fn cancel(&self);
+}
+
+impl RunningTile for TileJob {
+    fn poll(&mut self) -> TilePoll {
+        TileJob::poll(self)
+    }
+
+    fn cancel(&self) {
+        TileJob::cancel(self);
+    }
+}
+
+/// The compression-repair model (1×) through the shared AI client, as a [`TileRunner`].
+pub struct RepairTiles {
+    inference: std::sync::Arc<Inference>,
+}
+
+impl RepairTiles {
+    /// The repair model's tiles, run by `inference`.
+    pub fn new(inference: std::sync::Arc<Inference>) -> Self {
+        RepairTiles { inference }
+    }
+}
+
+impl TileRunner for RepairTiles {
+    fn ready(&self) -> Result<String, String> {
+        match self.inference.repair_status() {
+            UpscaleStatus::Ready { model, .. } => Ok(model),
+            UpscaleStatus::Unavailable { reason } => Err(reason),
+        }
+    }
+
+    fn context(&self) -> u32 {
+        self.inference.repair_tiling().context
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        self.inference.repair_tiling().max_pixels
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn blends(&self) -> bool {
+        self.inference.repair_tiling().blends
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.inference.start_repair_tile(rgb, w, h).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
+    }
+}
+
+/// One of RePixel's models through the shared AI client, as a [`TileRunner`].
+pub struct ModelTiles {
+    inference: std::sync::Arc<Inference>,
+    model: UpscaleModel,
+}
+
+impl ModelTiles {
+    /// `model`'s tiles, run by `inference`.
+    pub fn new(inference: std::sync::Arc<Inference>, model: UpscaleModel) -> Self {
+        ModelTiles { inference, model }
+    }
+}
+
+impl TileRunner for ModelTiles {
+    fn ready(&self) -> Result<String, String> {
+        match self.inference.status(self.model) {
+            UpscaleStatus::Ready { model, .. } => Ok(model),
+            UpscaleStatus::Unavailable { reason } => Err(reason),
+        }
+    }
+
+    fn context(&self) -> u32 {
+        self.inference.tiling(self.model).context
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        self.inference.tiling(self.model).max_pixels
+    }
+
+    fn scale(&self) -> u32 {
+        self.inference.native_scale(self.model)
+    }
+
+    fn blends(&self) -> bool {
+        self.inference.tiling(self.model).blends
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        self.windows_at(self.scale())
+    }
+
+    fn scales(&self) -> Vec<u32> {
+        self.inference.native_scales(self.model)
+    }
+
+    fn windows_at(&self, scale: u32) -> Option<Windows> {
+        self.inference.windows(self.model, scale).map(Windows::quarter_overlap)
+    }
+
+    /// The fine-detail model draws detail of its own: it takes a picture as it is unless a shrink is asked for.
+    fn shrinks_to_real_detail(&self) -> bool {
+        self.model != UpscaleModel::FineDetail
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.start_with(rgb, w, h, &TileOptions::default())
+    }
+
+    fn start_with(&self, rgb: Vec<u8>, w: u32, h: u32, options: &TileOptions) -> Result<Box<dyn RunningTile>, String> {
+        self.inference
+            .start_tile_with(self.model, rgb, w, h, options.denoise, options.creativity)
+            .map(|job| Box::new(job) as Box<dyn RunningTile>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A runner with several native scales held at one of them for a run: its scale, windows and tiles are that
+/// scale's (a fixed-window model's tile size says the scale).
+struct AtScale<'a> {
+    runner: &'a dyn TileRunner,
+    scale: u32,
+}
+
+impl TileRunner for AtScale<'_> {
+    fn ready(&self) -> Result<String, String> {
+        self.runner.ready()
+    }
+
+    fn context(&self) -> u32 {
+        self.runner.context()
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        self.runner.max_tile_pixels()
+    }
+
+    fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    fn blends(&self) -> bool {
+        self.runner.blends()
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        self.runner.windows_at(self.scale)
+    }
+
+    fn scales(&self) -> Vec<u32> {
+        vec![self.scale]
+    }
+
+    fn windows_at(&self, scale: u32) -> Option<Windows> {
+        self.runner.windows_at(scale)
+    }
+
+    fn shrinks_to_real_detail(&self) -> bool {
+        self.runner.shrinks_to_real_detail()
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.runner.start(rgb, w, h)
+    }
+
+    fn start_with(&self, rgb: Vec<u8>, w: u32, h: u32, options: &TileOptions) -> Result<Box<dyn RunningTile>, String> {
+        self.runner.start_with(rgb, w, h, options)
+    }
+}
+
+/// Of `scales`, the smallest that takes `start` to at least `target` in one pass; the largest when none does
+/// (chained passes then reach it).
+fn pick_scale(scales: &[u32], start: (u32, u32), target: (u32, u32)) -> u32 {
+    let need = (f64::from(target.0) / f64::from(start.0.max(1))).max(f64::from(target.1) / f64::from(start.1.max(1)));
+    let mut sorted = scales.to_vec();
+    sorted.sort_unstable();
+    sorted.iter().copied().find(|&s| f64::from(s) >= need - 1e-9).or_else(|| sorted.last().copied()).unwrap_or(1)
+}
+
+/// A picture to enlarge: interleaved RGBA8, sRGB.
+#[derive(Debug, Clone, Copy)]
+pub struct Picture<'a> {
+    pub dimensions: Dimensions,
+    pub rgba: &'a [u8],
+}
+
+/// The enlarged picture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Enhanced {
+    /// Its size: the plan's target.
+    pub dimensions: Dimensions,
+    /// Interleaved RGBA8, sRGB.
+    pub rgba: Vec<u8>,
+    /// How the size asked for was reached.
+    pub plan: ScalePlan,
+    /// The model's name.
+    pub model: String,
+    /// How many tiles ran, over every pass.
+    pub tiles: u32,
+    /// How many times the picture was shrunk to its real detail first (1: not shrunk).
+    pub detail: u32,
+    /// How many model passes ran.
+    pub passes: u32,
+}
+
+/// Why a picture was not enlarged.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EnhanceError {
+    /// No model can run; the runner's reason.
+    #[error("{0}")]
+    NotReady(String),
+    /// Stopped on request.
+    #[error("cancelled")]
+    Cancelled,
+    /// The model failed or gave something unusable.
+    #[error("the model failed: {0}")]
+    Model(String),
+    /// The picture or the request is not valid.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<CoreError> for EnhanceError {
+    fn from(e: CoreError) -> Self {
+        EnhanceError::Invalid(e.to_string())
+    }
+}
+
+impl From<TileError> for EnhanceError {
+    fn from(e: TileError) -> Self {
+        EnhanceError::Invalid(e.to_string())
+    }
+}
+
+/// Enlarges `picture` to the size `request` gives it, starting from the detail `detail` says the picture holds.
+/// `progress(done, total)` is called with tiles done over every pass, first with none; `cancel` is read before each
+/// tile and while one runs.
+pub fn upscale(
+    runner: &dyn TileRunner,
+    picture: Picture<'_>,
+    request: ScaleRequest,
+    detail: SourceDetail,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u32, u32),
+) -> Result<Enhanced, EnhanceError> {
+    let model = runner.ready().map_err(EnhanceError::NotReady)?;
+    let (w, h) = (picture.dimensions.width(), picture.dimensions.height());
+    let expected = repixel_tiling::buffer_len(w, h, 4)?;
+    if picture.rgba.len() != expected {
+        return Err(EnhanceError::Invalid(format!("{} bytes of pixels for a {} picture", picture.rgba.len(), picture.dimensions)));
+    }
+    // A request the source cannot take is refused before any model work.
+    let target = request.target_for(picture.dimensions)?;
+    detail.validate()?;
+    if runner.scales().iter().any(|s| !(1..=8).contains(s)) {
+        return Err(EnhanceError::Model(format!("a model scale of {:?}", runner.scales())));
+    }
+    let k = match detail {
+        SourceDetail::Auto if runner.shrinks_to_real_detail() => detail_scale(picture.rgba, w, h),
+        SourceDetail::Auto | SourceDetail::Full => 1,
+        SourceDetail::Shrink { factor } => factor,
+    };
+    let start = (w.div_ceil(k).max(1), h.div_ceil(k).max(1));
+    let (tw, th) = (target.width(), target.height());
+    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, (tw, th)) };
+    let runner: &dyn TileRunner = &at;
+    let scale = runner.scale();
+    let Passes { sizes, plans } = plan_passes(runner, start, (tw, th))?;
+    let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
+    let mut counter = Counter { done: 0, total, report: progress };
+    (counter.report)(0, total);
+    let mut current: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut size = (w, h);
+    for (&(pw, ph), plan) in sizes.iter().zip(&plans) {
+        if size != (pw, ph) {
+            current = resample(&current, 3, (size.0 as usize, size.1 as usize), (pw as usize, ph as usize), Filter::Lanczos3);
+        }
+        current = run_pass(runner, Pass { rgb: &current, size: (pw, ph), plan }, &mut counter, cancel)?;
+        size = (pw * scale, ph * scale);
+    }
+    let native = NativeScale::new(scale)?;
+    let plan = ScalePlan::new(picture.dimensions, request, native)?;
+    let rgb = if size == (tw, th) { current } else { resample(&current, 3, (size.0 as usize, size.1 as usize), (tw as usize, th as usize), Filter::Lanczos3) };
+    let alpha = translucent(picture.rgba).then(|| {
+        let source: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        resample(&source, 1, (w as usize, h as usize), (tw as usize, th as usize), Filter::Mitchell)
+    });
+    let rgba = match alpha {
+        Some(alpha) => rgb.as_chunks::<3>().0.iter().zip(&alpha).flat_map(|(p, a)| [p[0], p[1], p[2], *a]).collect(),
+        None => rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+    };
+    let passes = u32::try_from(sizes.len()).unwrap_or(u32::MAX);
+    Ok(Enhanced { dimensions: target, rgba, plan, model, tiles: total, detail: k, passes })
+}
+
+/// Each pass's input size and how it is cut, from `start` to `target` with `runner` at its one scale.
+struct Passes {
+    sizes: Vec<(u32, u32)>,
+    plans: Vec<PassPlan>,
+}
+
+fn plan_passes(runner: &dyn TileRunner, start: (u32, u32), target: (u32, u32)) -> Result<Passes, EnhanceError> {
+    let sizes = passes(start, target, runner.scale());
+    let plans = sizes.iter().map(|&size| plan_pass(runner, size)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Passes { sizes, plans })
+}
+
+/// What a run would do, worked out before it starts: the native scale `runner` would run at, how many passes and how
+/// many tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Workload {
+    pub scale: u32,
+    pub passes: u32,
+    pub tiles: u32,
+}
+
+/// The [`Workload`] of enlarging a `source`-sized picture to `request` with `detail` as [`upscale`] takes it. A
+/// picture whose real detail is measured ([`SourceDetail::Auto`]) is counted at the shrink that makes the most work
+/// (the most tiles, then passes) of those the measure can find, none included, since its pixels are not read here:
+/// a shrink can add a pass and tiles as well as take them away. A model that takes such a picture as it is
+/// ([`TileRunner::shrinks_to_real_detail`]) is counted at its size.
+pub fn workload(runner: &dyn TileRunner, source: Dimensions, request: ScaleRequest, detail: SourceDetail) -> Result<Workload, EnhanceError> {
+    detail.validate()?;
+    let measurable = source.width() >= DETAIL_MIN && source.height() >= DETAIL_MIN;
+    let shrinks = match detail {
+        SourceDetail::Auto if runner.shrinks_to_real_detail() && measurable => 1..=repixel_core::MAX_SHRINK,
+        SourceDetail::Auto | SourceDetail::Full => 1..=1,
+        SourceDetail::Shrink { factor } => factor..=factor,
+    };
+    let mut most: Option<Workload> = None;
+    for k in shrinks {
+        let work = workload_at(runner, source, request, k)?;
+        if most.is_none_or(|m| (work.tiles, work.passes) > (m.tiles, m.passes)) {
+            most = Some(work);
+        }
+    }
+    most.ok_or_else(|| EnhanceError::Invalid("no real-detail shrink to count".to_owned()))
+}
+
+/// The [`Workload`] of enlarging a `source`-sized picture to `request` from one `k`th of its size.
+fn workload_at(runner: &dyn TileRunner, source: Dimensions, request: ScaleRequest, k: u32) -> Result<Workload, EnhanceError> {
+    let target = request.target_for(source)?;
+    let k = k.max(1);
+    let start = (source.width().div_ceil(k).max(1), source.height().div_ceil(k).max(1));
+    let (tw, th) = (target.width(), target.height());
+    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, (tw, th)) };
+    let Passes { sizes, plans } = plan_passes(&at, start, (tw, th))?;
+    let tiles = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
+    Ok(Workload { scale: at.scale, passes: u32::try_from(sizes.len()).unwrap_or(u32::MAX), tiles })
+}
+
+/// The input size of each model pass: the first at the picture's real detail size, more while one more full pass
+/// would still fall short of the target, the last shrunk so its output just reaches the target. A picture whose
+/// first pass reaches the target runs once, then is resampled to it.
+fn passes(start: (u32, u32), target: (u32, u32), scale: u32) -> Vec<(u32, u32)> {
+    let mut sizes = vec![start];
+    let mut current = start;
+    if scale < 2 {
+        return sizes;
+    }
+    while (current.0 * scale < target.0 || current.1 * scale < target.1) && sizes.len() < MAX_PASSES {
+        let out = (current.0 * scale, current.1 * scale);
+        let reaches = out.0.saturating_mul(scale) >= target.0 && out.1.saturating_mul(scale) >= target.1;
+        let next = if reaches { (target.0.div_ceil(scale).min(out.0), target.1.div_ceil(scale).min(out.1)) } else { out };
+        sizes.push(next);
+        current = next;
+    }
+    sizes
+}
+
+/// The tile window: for a model that tiles exactly, a core of at most [`MAX_CORE`] with its context around it; for
+/// one whose tiles are blended, the largest tile it takes, so most pictures run whole.
+/// Runs a 1× restoring model (compression repair) over `picture`, tile by tile, and blends its result with the
+/// picture at `strength` (0 to 1; 0 leaves it as it is). Alpha is kept. Returns the repaired RGBA8 pixels at the
+/// picture's size.
+pub fn repair(
+    runner: &dyn TileRunner,
+    picture: Picture<'_>,
+    strength: f32,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u32, u32),
+) -> Result<Vec<u8>, EnhanceError> {
+    runner.ready().map_err(EnhanceError::NotReady)?;
+    let (w, h) = (picture.dimensions.width(), picture.dimensions.height());
+    if picture.rgba.len() != repixel_tiling::buffer_len(w, h, 4)? {
+        return Err(EnhanceError::Invalid(format!("{} bytes of pixels for a {} picture", picture.rgba.len(), picture.dimensions)));
+    }
+    if runner.scale() != 1 {
+        return Err(EnhanceError::Model(format!("a repair model must keep the size, not scale by {}", runner.scale())));
+    }
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return Ok(picture.rgba.to_vec());
+    }
+    let plan = plan_pass(runner, (w, h))?;
+    let total = u32::try_from(plan.tiles.len()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
+    let mut counter = Counter { done: 0, total, report: progress };
+    (counter.report)(0, total);
+    let rgb: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let cleaned = run_pass(runner, Pass { rgb: &rgb, size: (w, h), plan: &plan }, &mut counter, cancel)?;
+    let mix = |original: u8, repaired: u8| (strength * f32::from(repaired) + (1.0 - strength) * f32::from(original)).round().clamp(0.0, 255.0) as u8;
+    Ok(picture
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cleaned.as_chunks::<3>().0)
+        .flat_map(|(p, q)| [mix(p[0], q[0]), mix(p[1], q[1]), mix(p[2], q[2]), p[3]])
+        .collect())
+}
+
+fn tile_window(runner: &dyn TileRunner) -> Result<u32, EnhanceError> {
+    let context = runner.context();
+    if runner.blends() {
+        let edge = u32::try_from(runner.max_tile_pixels().isqrt()).unwrap_or(u32::MAX);
+        if edge <= 2 * context + 16 {
+            return Err(EnhanceError::Invalid("the model's tiles are too small for their overlap".to_owned()));
+        }
+        return Ok(edge);
+    }
+    Ok(tile_core(runner.max_tile_pixels(), context)? + 2 * context)
+}
+
+/// How one pass is cut: its tiles, over the picture padded to `padded` (the picture's own size unless the model takes
+/// whole windows larger than it).
+struct PassPlan {
+    tiles: Vec<repixel_tiling::Tile>,
+    padded: (u32, u32),
+}
+
+/// The tiles for a pass over a picture of `size`: fixed windows over the picture padded to at least one window for a
+/// model that takes them, otherwise cores with their context.
+fn plan_pass(runner: &dyn TileRunner, size: (u32, u32)) -> Result<PassPlan, EnhanceError> {
+    match runner.windows() {
+        Some(windows) => {
+            let padded = (size.0.max(windows.side), size.1.max(windows.side));
+            Ok(PassPlan { tiles: repixel_tiling::plan_windows(padded.0, padded.1, windows)?, padded })
+        }
+        None => Ok(PassPlan { tiles: repixel_tiling::plan_uniform(size.0, size.1, tile_window(runner)?, runner.context())?, padded: size }),
+    }
+}
+
+/// One pass's input: RGB8 pixels of `size`, and how to cut them.
+struct Pass<'a> {
+    rgb: &'a [u8],
+    size: (u32, u32),
+    plan: &'a PassPlan,
+}
+
+/// Tiles done over every pass, and where to report them.
+struct Counter<'a> {
+    done: u32,
+    total: u32,
+    report: &'a mut dyn FnMut(u32, u32),
+}
+
+/// One model pass, tile by tile; returns the output at the model's scale.
+fn run_pass(runner: &dyn TileRunner, pass: Pass<'_>, counter: &mut Counter<'_>, cancel: &AtomicBool) -> Result<Vec<u8>, EnhanceError> {
+    let (sw, sh) = pass.size;
+    let (w, h) = pass.plan.padded;
+    let padded;
+    let rgb = if (w, h) == (sw, sh) {
+        pass.rgb
+    } else {
+        padded = repixel_tiling::pad_edges(pass.rgb, sw, sh, 3, w, h)?.0;
+        &padded
+    };
+    let scale = runner.scale();
+    let windowed = runner.windows().is_some();
+    let (rw, rh) = (w.checked_mul(scale).ok_or(TileError::TooLarge)?, h.checked_mul(scale).ok_or(TileError::TooLarge)?);
+    let mut blend = if windowed || runner.blends() { Some(repixel_tiling::Blend::new(rw, rh, 3)?) } else { None };
+    let mut result = if blend.is_none() { vec![0u8; repixel_tiling::buffer_len(rw, rh, 3)?] } else { Vec::new() };
+    for tile in &pass.plan.tiles {
+        if cancel.load(Ordering::Acquire) {
+            return Err(EnhanceError::Cancelled);
+        }
+        let input = repixel_tiling::extract(rgb, w, h, 3, tile.input)?;
+        let job = runner.start(input, tile.input.w, tile.input.h).map_err(EnhanceError::Model)?;
+        let (out, ow, oh) = finish(job, cancel)?;
+        if tile_scale(tile.input.w, tile.input.h, ow, oh)? != scale {
+            return Err(EnhanceError::Model(format!("the model said {scale}× and gave {}×", ow / tile.input.w.max(1))));
+        }
+        match blend.as_mut() {
+            Some(blend) if windowed => blend.add_hann(tile, scale, (w, h), &out)?,
+            Some(blend) => blend.add(tile, scale, runner.context(), (w, h), &out)?,
+            None => repixel_tiling::place(&mut result, w, h, 3, scale, tile, &out)?,
+        }
+        counter.done += 1;
+        (counter.report)(counter.done, counter.total);
+    }
+    let out = blend.map_or(result, repixel_tiling::Blend::finish);
+    if (w, h) == (sw, sh) {
+        return Ok(out);
+    }
+    // The padding's output is cut away.
+    Ok(repixel_tiling::extract(&out, rw, rh, 3, repixel_tiling::Rect { x: 0, y: 0, w: sw * scale, h: sh * scale })?)
+}
+
+/// How many times larger a picture is than the detail it holds: 1 for a sharp picture, up to
+/// [`repixel_core::MAX_SHRINK`] for one that was enlarged before. Shrinking by k and enlarging back loses almost
+/// nothing (under [`DETAIL_TOLERANCE`] grey levels, RMS) from a picture with no detail finer than k pixels; the answer
+/// is the largest k from 2 that does, or 1 when even halving loses more. Measured on the centre region's luminance.
+pub fn detail_scale(rgba: &[u8], width: u32, height: u32) -> u32 {
+    let (w, h) = (width as usize, height as usize);
+    if width < DETAIL_MIN || height < DETAIL_MIN || rgba.len() != w * h * 4 {
+        return 1;
+    }
+    let (sw, sh) = (w.min(DETAIL_SAMPLE), h.min(DETAIL_SAMPLE));
+    let (x0, y0) = ((w - sw) / 2, (h - sh) / 2);
+    let mut luma = Vec::with_capacity(sw * sh);
+    for y in y0..y0 + sh {
+        let row = rgba.get((y * w + x0) * 4..(y * w + x0 + sw) * 4).unwrap_or_default();
+        luma.extend(row.as_chunks::<4>().0.iter().map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])));
+    }
+    let plane = Plane { width: sw, height: sh, data: luma };
+    let loss = |k: u32| -> f64 {
+        let small = resize(&plane, sw.div_ceil(k as usize), sh.div_ceil(k as usize), Filter::Lanczos3);
+        let back = resize(&small, sw, sh, Filter::Lanczos3);
+        let m = 8.min(sw / 4).min(sh / 4);
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        for y in m..sh - m {
+            let (a, b) = (back.data.get(y * sw + m..y * sw + sw - m), plane.data.get(y * sw + m..y * sw + sw - m));
+            for (p, q) in a.unwrap_or_default().iter().zip(b.unwrap_or_default()) {
+                let d = f64::from(p - q);
+                sum += d * d;
+                n += 1;
+            }
+        }
+        (sum / n.max(1) as f64).sqrt()
+    };
+    (2..=repixel_core::MAX_SHRINK).take_while(|&k| loss(k) <= DETAIL_TOLERANCE).last().unwrap_or(1)
+}
+
+/// The tile core edge for a model taking `max_pixels` with `context` around each core.
+fn tile_core(max_pixels: u64, context: u32) -> Result<u32, EnhanceError> {
+    let edge = u32::try_from(max_pixels.isqrt()).unwrap_or(u32::MAX);
+    let core = edge.saturating_sub(context.saturating_mul(2)).min(MAX_CORE);
+    if core < 16 {
+        return Err(EnhanceError::Invalid("the model's tiles are too small for its own context".to_owned()));
+    }
+    Ok(core)
+}
+
+/// Waits for a tile, cancelling it when asked.
+fn finish(mut job: Box<dyn RunningTile>, cancel: &AtomicBool) -> Result<(Vec<u8>, u32, u32), EnhanceError> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            job.cancel();
+            return Err(EnhanceError::Cancelled);
+        }
+        match job.poll() {
+            TilePoll::Running(_) => std::thread::sleep(POLL),
+            TilePoll::Done { rgb, width, height } => return Ok((rgb, width, height)),
+            TilePoll::Failed(e) => return Err(EnhanceError::Model(e)),
+            TilePoll::Cancelled => return Err(EnhanceError::Cancelled),
+        }
+    }
+}
+
+/// The whole-number scale between a tile and the model's output for it.
+fn tile_scale(w: u32, h: u32, ow: u32, oh: u32) -> Result<u32, EnhanceError> {
+    let s = ow.checked_div(w).unwrap_or(0);
+    if s == 0 || s > 8 || ow != w * s || oh != h.saturating_mul(s) {
+        return Err(EnhanceError::Model(format!("a {w}×{h} tile came back {ow}×{oh}")));
+    }
+    Ok(s)
+}
+
+/// Whether any pixel is less than opaque.
+fn translucent(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+}
+
+/// Resamples interleaved 8-bit `channels` from `from` to `to`, one channel at a time (so only one channel's floats
+/// are held at once).
+fn resample(src: &[u8], channels: usize, from: (usize, usize), to: (usize, usize), filter: Filter) -> Vec<u8> {
+    let mut out = vec![0u8; to.0 * to.1 * channels];
+    for c in 0..channels {
+        let plane = Plane { width: from.0, height: from.1, data: src.iter().skip(c).step_by(channels).map(|&v| f32::from(v)).collect() };
+        let resized = resize(&plane, to.0, to.1, filter);
+        for (pixel, v) in out.chunks_exact_mut(channels).zip(resized.data) {
+            if let Some(slot) = pixel.get_mut(c) {
+                *slot = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_cores_leave_room_for_context_and_refuse_too_little() {
+        let core = tile_core(1024 * 1024, 34).unwrap();
+        assert!(u64::from(core + 68).pow(2) <= 1024 * 1024);
+        assert!(tile_core(40 * 40, 20).is_err());
+    }
+
+    #[test]
+    fn passes_start_at_the_real_detail_and_end_at_the_target() {
+        assert_eq!(passes((100, 80), (400, 320), 4), vec![(100, 80)], "a sharp picture at 4×: one pass");
+        assert_eq!(passes((100, 80), (200, 160), 4), vec![(100, 80)], "2×: one pass, then resampled down");
+        assert_eq!(passes((156, 156), (2496, 2496), 4), vec![(156, 156), (624, 624)], "shrunk 4×, asked 4×: two full passes");
+        assert_eq!(passes((100, 80), (800, 640), 4), vec![(100, 80), (200, 160)], "8×: the second pass starts from a shrunk first output");
+        assert_eq!(passes((156, 156), (624, 624), 4), vec![(156, 156)], "restored at its own size: one pass");
+        assert!(passes((10, 10), (100_000, 100_000), 4).len() <= MAX_PASSES);
+    }
+
+    #[test]
+    fn outputs_of_the_wrong_shape_are_refused() {
+        assert_eq!(tile_scale(10, 5, 40, 20), Ok(4));
+        assert!(tile_scale(10, 5, 40, 21).is_err());
+        assert!(tile_scale(10, 5, 5, 2).is_err());
+    }
+}

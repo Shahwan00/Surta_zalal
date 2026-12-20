@@ -1,0 +1,30 @@
+*~
+.DS_Store
+/target
+target/
+/dist
+/temp
+/log
+/secrets
+*.log
+__pycache__/
+# Shared checkouts a build may place inside the workspace (CRAFT_FONTS_DIR / CRAFT_I18N_DIR).
+/craft-fonts
+/craft-i18n
+# Downloaded or converted model weights never enter the repository.
+*.pth
+*.onnx
+*.safetensors
+/models/cache
+# Clean-room observation notes stay local (craft-contrib standards/clean-room.md).
+/plan/
+# The shared sample pictures are committed (samples/README.md); any other picture put in samples/ for trying the app by
+# hand stays local, since stock photos and pictures whose licence cannot be shown are not allowed in the repository
+# (craft-contrib standards/clean-room.md, sections 3 and 4).
+/samples/*
+!/samples/README.md
+!/samples/sample-original.jpg
+!/samples/sample-compressed.jpg
+# Agent tool files.
+.claude/
+.cursor/
